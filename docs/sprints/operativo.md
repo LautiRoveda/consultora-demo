@@ -83,6 +83,69 @@ Contraste: el path TS `createCalendarEventAction` SÍ crea los reminders (vía `
 
 #282. Cierra el hardening detectado en T-058: `requireBillingAccess` (`src/shared/billing/access.ts`) propagaba como **reject sin manejar** (→ 500) cualquier error transitorio de la query de suscripción, en vez de un failure de dominio limpio (a diferencia de `getCurrentConsultora`, que devuelve `null` y nunca tira). Migración de los call-sites al helper seguro `src/shared/auth/with-billing.ts` (billing en try/catch → discriminated-union failure en vez de tirar): **8 Server Actions → `requireMemberWithBilling`** + **7 route handlers → el nuevo `billingAccessForRoute`** (402 gated / 503 error + log). Consolidada la copia local de checklists. **−156 líneas.**
 
+## Auditoría de integridad 2026-08-03 → serie T-162..T-172
+
+Auditoría por radio de impacto contra los 10 principios de `docs/technical/01-principles.md`
+(hubs del grafo primero, después los 14 módulos + RAR; el cruce TS↔SQL a mano porque el
+grafo tiene 0 edges entre `src/` y `supabase/`). **65 hallazgos crudos → 11 refutados →
+54 en pie, cero críticos.** Los 6 de severidad alta y las refutaciones caras se
+verificaron a mano; A2/A3 se cerraron con una consulta read-only a producción sobre
+`information_schema.role_table_grants` + `pg_proc.proacl`.
+
+**Limpio** (dicho explícitamente): 42/42 tablas con RLS · las 4 vistas con
+`security_invoker = true` · cero policies con subquery inline (regla forward T-015
+cumplida) · las 122 funciones `security definer` con `search_path` fijado · **sin drift
+TS↔SQL** (11 RPCs, 44 tablas, `types.ts` al día) · webhook MP correcto de manual (HMAC
+timing-safe + anti-replay + re-fetch + idempotencia) · auth en las 23 Server Actions ·
+tools del asistente IA read-only y con client de sesión.
+
+Serie: **T-162** grants por columna en `consultoras` (billing gate) · **T-163** las 4 RPC
+de notificaciones abiertas a `anon` · **T-164** raíz de tenancy
+(`create_consultora_and_owner` + claim determinista) · **T-165** techo de gasto de IA
+(XFF + fail-open observable + cuotas) · **T-166** cascada de archivado · **T-167** SSRF de
+push + `/prototipo` · **T-168** fechas UTC → día civil AR · **T-169** idempotencia ·
+**T-171** tests de RLS directos + umbral de cobertura. El doc drift `src/modules/` ya
+tiene ticket propio: **T-076** (no se duplica).
+
+## T-162 ✅ Grants por columna en `consultoras`: cierra el bypass del billing gate — EN BRANCH
+
+Hallazgo A3. `consultoras_update_own_owner` (T-011, refactor T-015) habilitaba UPDATE de
+la fila **entera** a cualquier owner: sin restricción por columna, sin trigger BEFORE que
+congele nada (el único BEFORE es `set_updated_at`; T-121 sumó un AFTER que audita, no que
+previene). Y `getBillingStatus` cae a `plan`/`trial_hasta` cuando la consultora no tiene
+fila en `suscripciones` (`src/shared/billing/access.ts:63-70`). **Confirmado contra prod**:
+`authenticated` tenía `UPDATE` a nivel tabla (default de Supabase, ninguna migración lo
+revocó) → un owner con trial vencido emitía `PATCH /rest/v1/consultoras` con
+`{"trial_hasta":"2099-01-01"}` usando su propio JWT + la anon key pública, la USING pasaba
+y el gate volvía a ok. Quedaba en `audit_log` por T-121, pero no se prevenía.
+
+**Fix**: privilegio por columna. `revoke update on public.consultoras from anon,
+authenticated` + `grant update (auto_create_event_on_sign) ... to authenticated`. El censo
+de call-sites (`.from('consultoras').update(`) mostró que **una sola columna** la escribe
+el cliente de sesión: `auto_create_event_on_sign` (`settings/consultora/actions.ts:165`).
+`logo_storage_path` y `onboarding_completado_at` van por **service-role**
+(`logo/route.ts:147`, `settings/actions.ts:81`, `onboarding/mark-completed.ts:24`), así que
+no necesitan grant. `name`/`cuit` no tienen UI de edición hoy — si se agrega, el grant
+falla fuerte y obliga a sumarla acá deliberadamente (test 3 lo fija). `service_role` no se
+toca: conserva UPDATE completo (webhook MP, `sync_consultora_plan_from_suscripcion`, churn
+reaper). Los privilegios por columna se chequean contra el SET del statement, no contra lo
+que toca un trigger → `set_updated_at` sigue funcionando sin grant.
+
+Se suma `WITH CHECK` simétrico a la policy (hoy redundante sin grant sobre `id`, pero deja
+la policy correcta por sí sola si un grant futuro se amplía sin revisar esto).
+
+Migración `20260803000001_t162_consultoras_column_grants.sql` — primera del repo con
+`set lock_timeout`/`set statement_timeout`: es la primera desde T-151 con DDL que dispara
+`require-timeout-settings` de squawk (`drop policy`); las post-lint eran todas
+`create or replace function`, que no activa la regla. Tests: 7 en
+`src/tests/integration/t162-consultoras-column-grants.test.ts` (bypass muerto ×3, lo que
+debe seguir andando ×2, policy ortogonal al grant ×2).
+
+**Nota de doc**: el header de `20260605000001_t122_consultoras_plan_sync.sql:47` afirma que
+"el UPDATE de consultoras es service_role-only por RLS". Era falso y lo fue siempre. No se
+corrige ahí (las migraciones aplicadas son inmutables); desde T-162 la afirmación pasa a
+ser cierta salvo por `auto_create_event_on_sign`.
+
 ## T-060c 🔜 RPC atómica `close_checklist_execution` (flip + CAPA + gen_acciones en una tx) [BAJA — opcional]
 
 **Detectado en T-060b** (Enfoque 1, opción A). `cerrarEjecucionAction` inserta las CAPAs + invoca `gen_acciones_calendar_for` **antes** del flip a `cerrada` (último paso, CAS `.eq('estado','borrador')`). Eso garantiza que una ejecución `cerrada` SIEMPRE tenga sus CAPAs (el INSERT de CAPAs es fatal/pre-flip) y, en el happy path, sus eventos. Dos residuales conocidos, ambos de probabilidad ≈0 y auto-corregibles en reintento (la ejecución sigue `borrador` ante cualquier fallo pre-flip → todo re-corre idempotente):
