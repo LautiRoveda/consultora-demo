@@ -161,6 +161,56 @@ debe seguir andando ×3 —incluye logo_storage_path—, policy ortogonal al gra
 corrige ahí (las migraciones aplicadas son inmutables); desde T-162 la afirmación pasa a
 ser cierta salvo por `auto_create_event_on_sign`.
 
+## T-163 🔴→✅ Cerrar 6 RPC `security definer` invocables sin sesión (CRÍTICO) — EN BRANCH
+
+Hallazgo A2, **escalado a crítico durante la implementación**. La auditoría había marcado
+3 funciones sin `revoke` como severidad media ("cualquiera dispara notificaciones"). El
+censo de ACL efectivos en prod (`pg_proc.proacl`) encontró **6**, y una convierte el
+hallazgo en exfiltración de secreto.
+
+**Causa raíz, y es la lección forward**: en Supabase `revoke ... from public` **no** cierra
+nada. El proyecto corre `ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS TO anon,
+authenticated`, que da grants **nominales** a esos roles; revocar de `PUBLIC` no los toca.
+Por eso `set_cron_vault_secret` declaraba en su propio comentario *"Restringido a
+service_role"*, tenía su `revoke ... from public`, y seguía invocable por `anon`. **Un lint
+de "¿tiene revoke?" habría dado verde en las 3 funciones rotas.**
+
+Estado en prod antes (`=X` = PUBLIC): `process_pending_reminders`,
+`process_pending_billing_dunning` y `process_dunning_recovery` con `=X | anon |
+authenticated` (sin revoke); `process_epp_weekly_summary` y `process_subscription_churn`
+con `anon` (revoke que omitía `anon`); `set_cron_vault_secret` con `anon | authenticated`
+(ídem).
+
+**La cadena crítica**, explotable con sólo la anon key pública (que viaja en el bundle del
+cliente por diseño): el allowlist de `set_cron_vault_secret` incluye
+`cron_dispatch_base_url` → `process_pending_reminders` lee ese secret y arma
+`v_endpoint := v_base_url || '/api/calendar/dispatch-reminder'` → hace `net.http_post` con
+`'X-Internal-Cron-Secret', v_secret` en el header → **ambas son anon-invocables**. Dos
+requests y el `INTERNAL_CRON_SECRET` sale hacia un host arbitrario, más el pipeline de
+notificaciones entero redirigido. Ese secreto protege los 4 endpoints `/api/cron/*` y
+`dispatch-reminder`. **Rotarlo al cerrar**: desde el repo no hay forma de saber si se usó
+(mirar `net._http_response` / logs de pg_net).
+
+**Fix**: `revoke all ... from public, anon, authenticated` + `grant execute ... to
+service_role` en las 6. Los 5 cron jobs no se rompen: corren como `postgres` (verificado en
+`cron.job.username`), owner de las funciones, que conserva EXECUTE siempre.
+
+**Alcance deliberado**: sólo esas 6. El censo encontró 45 funciones más con ACL permisiva,
+pero **todas devuelven `trigger`** — PostgREST no las expone en `/rpc/` y Postgres rechaza
+invocarlas directo. Revocarlas sería ruido sin cambiar la superficie real.
+
+**Regla de lint nueva** (`scripts/lib/secdef-lint.mjs`, enganchada como 3er paso de
+`lint-migrations.mjs`): toda función `security definer` no-trigger de una migración nueva
+debe tener un `revoke` que **nombre `anon`**. Pragma de escape
+`-- lint:secdef-allow <nombre> — <motivo>`. 9 unit tests, dos de ellos con el **texto real**
+de las migraciones que abrieron el agujero (T-031 y T-109) como regresión.
+
+Tests de integración (6): anon → 42501 en las 6 RPC, más un positivo de `service_role`.
+Diseño defensivo: se assertea el código `42501` **exacto** (no "hubo error"), y a
+`set_cron_vault_secret` se le pasa un `secret_name` fuera del allowlist, así ni en el caso
+malo se escribe un secret. El positivo de `service_role` usa ese mismo nombre inválido:
+llegar al `P0001` del allowlist prueba que pasó privilegios sin ejecutar nada.
+
 ## T-060c 🔜 RPC atómica `close_checklist_execution` (flip + CAPA + gen_acciones en una tx) [BAJA — opcional]
 
 **Detectado en T-060b** (Enfoque 1, opción A). `cerrarEjecucionAction` inserta las CAPAs + invoca `gen_acciones_calendar_for` **antes** del flip a `cerrada` (último paso, CAS `.eq('estado','borrador')`). Eso garantiza que una ejecución `cerrada` SIEMPRE tenga sus CAPAs (el INSERT de CAPAs es fatal/pre-flip) y, en el happy path, sus eventos. Dos residuales conocidos, ambos de probabilidad ≈0 y auto-corregibles en reintento (la ejecución sigue `borrador` ante cualquier fallo pre-flip → todo re-corre idempotente):

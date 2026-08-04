@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { findViolations } from './lib/dml-lint.mjs';
+import { findSecdefViolations } from './lib/secdef-lint.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const MIGRATIONS_GLOB = 'supabase/migrations/*.sql';
@@ -162,5 +163,33 @@ if (dmlCount > 0) {
   log('Sin DML peligroso detectado (verde).');
 }
 
-// El job migrations-lint falla si CUALQUIERA de los dos pasos disparó.
-process.exit(squawkStatus !== 0 || dmlCount > 0 ? 1 : 0);
+// 4c. Pass de grants sobre `security definer` (T-163). En Supabase,
+// `revoke ... from public` NO quita los grants nominales que ALTER DEFAULT
+// PRIVILEGES le da a anon/authenticated → una función puede declararse
+// "service_role only", tener su revoke, y seguir invocable sin sesión vía
+// /rest/v1/rpc/. Por eso la regla exige que el revoke NOMBRE a `anon`: un
+// chequeo de "¿tiene revoke?" daba verde en las 3 funciones que la auditoría
+// 2026-08-03 encontró abiertas. Ver scripts/lib/secdef-lint.mjs.
+log('Chequeo de grants en funciones `security definer` (revoke debe nombrar anon)...');
+let secdefCount = 0;
+for (const abs of files) {
+  const violations = findSecdefViolations(readFileSync(abs, 'utf8'));
+  secdefCount += violations.length;
+  violations.forEach((v) =>
+    console.error(`[lint:migrations][secdef] ${abs}:${v.line}  ${v.snippet}`),
+  );
+}
+if (secdefCount > 0) {
+  console.error(
+    `\n[lint:migrations] ${secdefCount} función(es) security definer sin revoke que ` +
+      'nombre `anon`. Agregá `revoke all on function public.<f>(<args>) from public, ' +
+      'anon, authenticated;` + el grant que corresponda. Si es intencional (p.ej. una ' +
+      'función que authenticated SÍ debe invocar y ya revoca anon aparte), silenciá con ' +
+      '`-- lint:secdef-allow <nombre> — <motivo>`.',
+  );
+} else {
+  log('Grants de security definer OK (verde).');
+}
+
+// El job migrations-lint falla si CUALQUIERA de los tres pasos disparó.
+process.exit(squawkStatus !== 0 || dmlCount > 0 || secdefCount > 0 ? 1 : 0);
