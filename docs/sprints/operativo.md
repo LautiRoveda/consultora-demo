@@ -211,6 +211,46 @@ Diseño defensivo: se assertea el código `42501` **exacto** (no "hubo error"), 
 malo se escribe un secret. El positivo de `service_role` usa ese mismo nombre inválido:
 llegar al `P0001` del allowlist prueba que pasó privilegios sin ejecutar nada.
 
+## T-164 ✅ Raíz de tenancy: `create_consultora_and_owner` cerrada + claim determinista — EN BRANCH
+
+Hallazgo A1. Dos piezas que sólo eran peligrosas juntas.
+
+**Pieza 1** — la RPC estaba granteada a `authenticated` y no compara `p_user_id` contra
+`auth.uid()`. Como PostgREST expone `/rpc/`, cualquier logueado podía (a) auto-servirse
+consultoras, cada una con su trial 14d limpio y su propio billing gate, o (b) insertarle al
+uuid de un **tercero** una segunda membership — el UNIQUE es `(user_id, consultora_id)`, no
+`(user_id)`.
+
+**Pieza 2** — `custom_access_token_hook` resolvía el claim con `limit 1` **sin `order by`**,
+bajo un comentario que afirmaba que *"el UNIQUE en consultora_members ya garantiza maximo
+1"*. Falso: es compuesto. Con dos memberships Postgres puede devolver cualquiera → el claim
+`consultora_id` de la víctima podía apuntar al tenant del atacante: sus datos desaparecen
+(la RLS filtra por el claim) y sus escrituras nuevas aterrizan en el tenant equivocado.
+
+**Fix 1**: `revoke all ... from public, anon, authenticated` + grant sólo a `service_role`.
+El único caller productivo es la server action de signup, que ya la invoca con service-role
+a propósito — y hay un test de regresión que explica por qué (T-012/T-013: la sesión de
+`signUp()` no se propaga en cookies dentro de la misma request, así que con el client de
+sesión la RPC corría con rol `anon` efectivo). Los 5 call-sites de tests usan admin; el
+único con anon ya esperaba `permission denied`.
+
+**Fix 2**: `order by created_at asc, id asc` en el hook. No sólo lo vuelve determinista:
+hace ganar siempre a la membership **más vieja**, así que una fila plantada (necesariamente
+posterior) no puede secuestrar el claim. Defensa en profundidad — con el Fix 1 el vector de
+plantado ya queda cerrado.
+
+**No se agrega `unique (user_id)`**: el schema soporta m2m a propósito (`my_consultora_ids()`
+devuelve `setof uuid`; el comentario de la tabla dice *"MVP single-tenant per user pero el
+schema soporta m2m"*). Una constraint cerraría esa puerta de diseño para arreglar algo que
+el `order by` ya resuelve. Lo que sí se corrige es el comentario que afirmaba lo que no era.
+
+Migración `20260804000001_t164_tenancy_root_hardening.sql`; el cuerpo del hook se re-emite
+verbatim salvo el select y su comentario (misma firma → sin drift en `types.ts`). Los grants
+del hook se re-emiten porque el lint de T-163 exige que el revoke nombre `anon` en el mismo
+archivo. 5 tests de integración: los 3 de privilegios (logueado auto-servicio, logueado
+contra un tercero, anon) y los 2 del claim (con dos memberships gana la más vieja;
+estabilidad en 3 invocaciones).
+
 ## T-060c 🔜 RPC atómica `close_checklist_execution` (flip + CAPA + gen_acciones en una tx) [BAJA — opcional]
 
 **Detectado en T-060b** (Enfoque 1, opción A). `cerrarEjecucionAction` inserta las CAPAs + invoca `gen_acciones_calendar_for` **antes** del flip a `cerrada` (último paso, CAS `.eq('estado','borrador')`). Eso garantiza que una ejecución `cerrada` SIEMPRE tenga sus CAPAs (el INSERT de CAPAs es fatal/pre-flip) y, en el happy path, sus eventos. Dos residuales conocidos, ambos de probabilidad ≈0 y auto-corregibles en reintento (la ejecución sigue `borrador` ante cualquier fallo pre-flip → todo re-corre idempotente):
