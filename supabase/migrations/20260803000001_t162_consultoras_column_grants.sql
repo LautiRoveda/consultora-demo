@@ -30,13 +30,25 @@
 --
 --   columna                     cliente          ¿necesita el grant?
 --   --------------------------  ---------------  -------------------
---   logo_storage_path           service-role     NO  (logo/route.ts:147, settings/actions.ts:81)
---   onboarding_completado_at    service-role     NO  (onboarding/mark-completed.ts:24)
 --   auto_create_event_on_sign   sesión           SÍ  (settings/consultora/actions.ts:165)
+--   logo_storage_path (set)     sesión           SÍ  (api/settings/consultora/logo/route.ts:145)
+--   logo_storage_path (clear)   sesión           SÍ  (settings/consultora/actions.ts:79)
+--   onboarding_completado_at    service-role     NO  (onboarding/mark-completed.ts:22)
 --
--- O sea: UNA sola columna. `name` y `cuit` no tienen UI de edición hoy — si
--- mañana se agrega, este grant va a fallar fuerte y va a exigir sumarla acá
--- deliberadamente, que es el comportamiento que queremos.
+-- O sea: DOS columnas. Ojo con el flujo del logo: usa el service-role SOLO para
+-- el upload/cleanup del objeto de Storage, y el UPDATE de la columna lo hace con
+-- el cliente de SESIÓN a propósito (comentario AUD-003 en logo/route.ts:125-128:
+-- "Admin client se usa SOLO para storage upload + cleanup del path anterior").
+-- Un grant que lo omita rompe el alta y el borrado de logo — lo cazaron
+-- consultora-logo-actions.test.ts (tests 5/6/7) y el E2E consultora-logo.spec.ts.
+--
+-- `onboarding_completado_at` sí va por service-role, y su docblock explica por
+-- qué: el actor que dispara el onboarding puede no ser owner, y la policy es
+-- owner-only → con cliente de sesión un member no marcaría nada (RLS silenciosa).
+--
+-- `name` y `cuit` no tienen UI de edición hoy — si mañana se agrega, este grant
+-- va a fallar fuerte y va a exigir sumarla acá deliberadamente, que es el
+-- comportamiento que queremos.
 --
 -- service_role NO se toca: sigue con UPDATE completo (lo usan el webhook de MP,
 -- sync_consultora_plan_from_suscripcion y el churn reaper).
@@ -63,10 +75,11 @@ set statement_timeout = '5s';
 -- 1. Cortar el UPDATE de tabla completa.
 revoke update on public.consultoras from anon, authenticated;
 
--- 2. Re-otorgar solo la columna que el cliente de sesión escribe.
+-- 2. Re-otorgar solo las columnas que el cliente de sesión escribe.
 --    anon queda sin UPDATE de ninguna columna (nunca lo necesitó: la policy
 --    exige is_owner_of_consultora, que anon no puede satisfacer).
-grant update (auto_create_event_on_sign) on public.consultoras to authenticated;
+grant update (auto_create_event_on_sign, logo_storage_path)
+  on public.consultoras to authenticated;
 
 -- 3. WITH CHECK explícito en la policy (defensa en profundidad).
 --    Hoy es redundante —sin grant sobre `id` nadie puede mover la fila a otro
@@ -89,4 +102,5 @@ comment on policy consultoras_update_own_owner on public.consultoras is
   'T-011 (refactor T-015, hardening T-162): UPDATE solo si es la consultora del '
   'JWT claim Y el user es owner, con WITH CHECK simétrico. El alcance real de '
   'escritura lo acota el grant por columna de T-162: authenticated solo puede '
-  'escribir auto_create_event_on_sign. plan/trial_hasta son service_role-only.';
+  'escribir auto_create_event_on_sign y logo_storage_path. plan, trial_hasta, '
+  'name, cuit y onboarding_completado_at son service_role-only.';

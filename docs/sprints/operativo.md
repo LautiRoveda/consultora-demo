@@ -120,16 +120,31 @@ revocó) → un owner con trial vencido emitía `PATCH /rest/v1/consultoras` con
 y el gate volvía a ok. Quedaba en `audit_log` por T-121, pero no se prevenía.
 
 **Fix**: privilegio por columna. `revoke update on public.consultoras from anon,
-authenticated` + `grant update (auto_create_event_on_sign) ... to authenticated`. El censo
-de call-sites (`.from('consultoras').update(`) mostró que **una sola columna** la escribe
-el cliente de sesión: `auto_create_event_on_sign` (`settings/consultora/actions.ts:165`).
-`logo_storage_path` y `onboarding_completado_at` van por **service-role**
-(`logo/route.ts:147`, `settings/actions.ts:81`, `onboarding/mark-completed.ts:24`), así que
-no necesitan grant. `name`/`cuit` no tienen UI de edición hoy — si se agrega, el grant
-falla fuerte y obliga a sumarla acá deliberadamente (test 3 lo fija). `service_role` no se
-toca: conserva UPDATE completo (webhook MP, `sync_consultora_plan_from_suscripcion`, churn
-reaper). Los privilegios por columna se chequean contra el SET del statement, no contra lo
-que toca un trigger → `set_updated_at` sigue funcionando sin grant.
+authenticated` + `grant update (auto_create_event_on_sign, logo_storage_path) ... to
+authenticated`. **Dos** columnas, que son las que escribe el cliente de sesión:
+`auto_create_event_on_sign` (`settings/consultora/actions.ts:165`) y `logo_storage_path`
+(`api/settings/consultora/logo/route.ts:145` al subir + `settings/consultora/actions.ts:79`
+al borrar). `onboarding_completado_at` sí va por service-role y su docblock explica por
+qué: el actor que dispara el onboarding puede no ser owner y la policy es owner-only, así
+que con cliente de sesión un member no marcaría nada. `name`/`cuit` no tienen UI de edición
+hoy — si se agrega, el grant falla fuerte y obliga a sumarla acá deliberadamente (test 3 lo
+fija). `service_role` no se toca: conserva UPDATE completo (webhook MP,
+`sync_consultora_plan_from_suscripcion`, churn reaper). Los privilegios por columna se
+chequean contra el SET del statement, no contra lo que toca un trigger → `set_updated_at`
+sigue funcionando sin grant.
+
+**Trampa que costó un CI rojo**: el flujo del logo usa el service-role SOLO para el objeto
+de Storage y hace el UPDATE de la columna con el cliente de **sesión**, a propósito
+(comentario AUD-003 en `logo/route.ts:125-128`). Un censo por proximidad al
+`createServiceRoleClient()` lo atribuye mal y deja `logo_storage_path` fuera del grant →
+rompe alta y borrado de logo. Lo cazaron `consultora-logo-actions.test.ts` (5/6/7) y el E2E
+`consultora-logo.spec.ts`. **Al auditar qué cliente hace un write, seguir la cadena
+`X.from(...)`, no el `createClient` más cercano.**
+
+`rls.test.ts` ("userA NO puede UPDATE consultora de otro tenant") pasa a escribir
+`auto_create_event_on_sign` en vez de `name`: con `name` ya inescribible el test daría
+42501 y dejaría de ejercitar lo que quiere (que la RLS filtra el UPDATE cross-tenant). La
+inescribibilidad de `name` la cubre el test 3 del archivo nuevo.
 
 Se suma `WITH CHECK` simétrico a la policy (hoy redundante sin grant sobre `id`, pero deja
 la policy correcta por sí sola si un grant futuro se amplía sin revisar esto).
@@ -137,9 +152,9 @@ la policy correcta por sí sola si un grant futuro se amplía sin revisar esto).
 Migración `20260803000001_t162_consultoras_column_grants.sql` — primera del repo con
 `set lock_timeout`/`set statement_timeout`: es la primera desde T-151 con DDL que dispara
 `require-timeout-settings` de squawk (`drop policy`); las post-lint eran todas
-`create or replace function`, que no activa la regla. Tests: 7 en
+`create or replace function`, que no activa la regla. Tests: 8 en
 `src/tests/integration/t162-consultoras-column-grants.test.ts` (bypass muerto ×3, lo que
-debe seguir andando ×2, policy ortogonal al grant ×2).
+debe seguir andando ×3 —incluye logo_storage_path—, policy ortogonal al grant ×2).
 
 **Nota de doc**: el header de `20260605000001_t122_consultoras_plan_sync.sql:47` afirma que
 "el UPDATE de consultoras es service_role-only por RLS". Era falso y lo fue siempre. No se

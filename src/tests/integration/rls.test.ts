@@ -182,17 +182,27 @@ describe('RLS: consultoras', () => {
   });
 
   it('userA NO puede UPDATE consultora de otro tenant (cB)', async () => {
+    // T-162: se escribe `auto_create_event_on_sign` y no `name` porque desde el
+    // grant por columna `name` ya no es escribible por `authenticated` en NINGUNA
+    // fila — daría 42501 y el test dejaría de ejercitar lo que quiere ejercitar
+    // (que la RLS filtra el UPDATE cross-tenant antes de tocar la fila).
+    // Que `name` sea inescribible lo cubre t162-consultoras-column-grants test 3.
     const { data, error } = await clientA
       .from('consultoras')
-      .update({ name: 'Hackeada' })
+      .update({ auto_create_event_on_sign: true })
       .eq('id', cBId)
       .select();
     // Sin error explícito pero 0 rows afectadas (RLS filtra antes del UPDATE).
     expect(error).toBeNull();
     expect(data).toEqual([]);
     // Verificar que cB no cambió.
-    const { data: check } = await admin.from('consultoras').select('name').eq('id', cBId).single();
+    const { data: check } = await admin
+      .from('consultoras')
+      .select('name, auto_create_event_on_sign')
+      .eq('id', cBId)
+      .single();
     expect(check?.name).toBe('Test Consultora B');
+    expect(check?.auto_create_event_on_sign).not.toBe(true);
   });
 });
 

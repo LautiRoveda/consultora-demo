@@ -8,14 +8,21 @@
  * auto-extendía el trial con un PATCH y su propio JWT.
  *
  * Lo que fija este test:
- *  - `authenticated` puede escribir SOLO `auto_create_event_on_sign` (la única
- *    columna que el cliente de sesión escribe: settings/consultora/actions.ts:165).
+ *  - `authenticated` puede escribir SOLO `auto_create_event_on_sign`
+ *    (settings/consultora/actions.ts:165) y `logo_storage_path`
+ *    (api/settings/consultora/logo/route.ts:145 + settings/consultora/actions.ts:79).
  *  - `plan` y `trial_hasta` son service_role-only → el bypass del gate está muerto.
  *  - `name`/`cuit` tampoco: si mañana se agrega UI de edición, este test falla y
  *    obliga a sumar la columna al grant deliberadamente (ese es el punto).
  *  - service_role conserva UPDATE completo (lo necesitan el webhook de MP,
  *    sync_consultora_plan_from_suscripcion y el churn reaper).
  *  - La policy sigue exigiendo owner: un member no escribe ni la columna abierta.
+ *
+ * OJO con `logo_storage_path` (test 5): el flujo del logo usa service-role SOLO
+ * para el objeto de Storage, y el UPDATE de la columna va con el cliente de
+ * SESIÓN a propósito (AUD-003, logo/route.ts:125-128). La primera versión de
+ * esta migración lo omitió del grant y rompió el alta/borrado de logo; lo
+ * cazaron consultora-logo-actions.test.ts (5/6/7) y el E2E consultora-logo.spec.ts.
  *
  * Correr local: `set -a && source .env.local && set +a && pnpm test:integration src/tests/integration/t162-consultoras-column-grants.test.ts`.
  */
@@ -166,7 +173,7 @@ describe('T-162 · el bypass del billing gate está cerrado', () => {
 });
 
 describe('T-162 · lo que SÍ tiene que seguir funcionando', () => {
-  it('4. owner puede escribir auto_create_event_on_sign (la única columna del grant)', async () => {
+  it('4. owner puede escribir auto_create_event_on_sign', async () => {
     const { error } = await clientOwnerA
       .from('consultoras')
       .update({ auto_create_event_on_sign: false })
@@ -182,7 +189,25 @@ describe('T-162 · lo que SÍ tiene que seguir funcionando', () => {
     expect(data?.auto_create_event_on_sign).toBe(false);
   });
 
-  it('5. service_role conserva UPDATE completo (webhook MP / churn reaper / plan sync)', async () => {
+  it('5. owner puede escribir logo_storage_path (el flujo del logo lo hace con cliente de sesión, no service-role)', async () => {
+    const path = `${cAId}/logo-t162.png`;
+    const { error } = await clientOwnerA
+      .from('consultoras')
+      .update({ logo_storage_path: path })
+      .eq('id', cAId);
+
+    expect(error).toBeNull();
+
+    // Y el clear (removeConsultoraLogoAction) también va por sesión.
+    const { error: clearError } = await clientOwnerA
+      .from('consultoras')
+      .update({ logo_storage_path: null })
+      .eq('id', cAId);
+
+    expect(clearError).toBeNull();
+  });
+
+  it('6. service_role conserva UPDATE completo (webhook MP / churn reaper / plan sync)', async () => {
     const futuro = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
     const { error } = await admin
       .from('consultoras')
@@ -197,7 +222,7 @@ describe('T-162 · lo que SÍ tiene que seguir funcionando', () => {
 });
 
 describe('T-162 · la policy sigue mandando (grant y policy son ortogonales)', () => {
-  it('6. member NO puede escribir ni la columna abierta: la policy exige owner', async () => {
+  it('7. member NO puede escribir ni la columna abierta: la policy exige owner', async () => {
     // El grant por columna deja pasar el statement, así que NO hay error 42501:
     // corta la policy y PostgREST devuelve 0 filas afectadas.
     const { error, data } = await clientMemberA
@@ -217,7 +242,7 @@ describe('T-162 · la policy sigue mandando (grant y policy son ortogonales)', (
     expect(row?.auto_create_event_on_sign).toBe(false); // sigue el valor del test 4
   });
 
-  it('7. owner de cB no toca la consultora cA (cross-tenant)', async () => {
+  it('8. owner de cB no toca la consultora cA (cross-tenant)', async () => {
     const { error, data } = await clientOwnerB
       .from('consultoras')
       .update({ auto_create_event_on_sign: true })
