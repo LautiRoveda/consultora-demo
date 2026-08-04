@@ -302,7 +302,12 @@ test.describe('Calendario mensual', () => {
     // (no se skipean por hora 09:00 ART pasada).
     const fechaIso = farFutureIso(120);
     const { year, month } = ymOf(fechaIso);
-    const nextYear = month === 12 ? year + 2 : year + 1;
+    // recurrence_months=12 → el próximo vencimiento es SIEMPRE el mismo mes del
+    // año siguiente. El `month === 12 ? year + 2` que había acá era un bug
+    // latente: sólo se activa cuando hoy+120d cae en diciembre (ventana del 3/8
+    // al 2/9), y ahí esperaba year+2 mientras la app navegaba correctamente a
+    // year+1 → waitForURL timeout. No lo cazó nadie durante 11 meses del año.
+    const nextYear = year + 1;
     const nextMonth = month;
     const nextMonthSlug = `${nextYear}-${String(nextMonth).padStart(2, '0')}`;
 

@@ -83,6 +83,174 @@ Contraste: el path TS `createCalendarEventAction` SÍ crea los reminders (vía `
 
 #282. Cierra el hardening detectado en T-058: `requireBillingAccess` (`src/shared/billing/access.ts`) propagaba como **reject sin manejar** (→ 500) cualquier error transitorio de la query de suscripción, en vez de un failure de dominio limpio (a diferencia de `getCurrentConsultora`, que devuelve `null` y nunca tira). Migración de los call-sites al helper seguro `src/shared/auth/with-billing.ts` (billing en try/catch → discriminated-union failure en vez de tirar): **8 Server Actions → `requireMemberWithBilling`** + **7 route handlers → el nuevo `billingAccessForRoute`** (402 gated / 503 error + log). Consolidada la copia local de checklists. **−156 líneas.**
 
+## Auditoría de integridad 2026-08-03 → serie T-162..T-172
+
+Auditoría por radio de impacto contra los 10 principios de `docs/technical/01-principles.md`
+(hubs del grafo primero, después los 14 módulos + RAR; el cruce TS↔SQL a mano porque el
+grafo tiene 0 edges entre `src/` y `supabase/`). **65 hallazgos crudos → 11 refutados →
+54 en pie, cero críticos.** Los 6 de severidad alta y las refutaciones caras se
+verificaron a mano; A2/A3 se cerraron con una consulta read-only a producción sobre
+`information_schema.role_table_grants` + `pg_proc.proacl`.
+
+**Limpio** (dicho explícitamente): 42/42 tablas con RLS · las 4 vistas con
+`security_invoker = true` · cero policies con subquery inline (regla forward T-015
+cumplida) · las 122 funciones `security definer` con `search_path` fijado · **sin drift
+TS↔SQL** (11 RPCs, 44 tablas, `types.ts` al día) · webhook MP correcto de manual (HMAC
+timing-safe + anti-replay + re-fetch + idempotencia) · auth en las 23 Server Actions ·
+tools del asistente IA read-only y con client de sesión.
+
+Serie: **T-162** grants por columna en `consultoras` (billing gate) · **T-163** las 4 RPC
+de notificaciones abiertas a `anon` · **T-164** raíz de tenancy
+(`create_consultora_and_owner` + claim determinista) · **T-165** techo de gasto de IA
+(XFF + fail-open observable + cuotas) · **T-166** cascada de archivado · **T-167** SSRF de
+push + `/prototipo` · **T-168** fechas UTC → día civil AR · **T-169** idempotencia ·
+**T-171** tests de RLS directos + umbral de cobertura. El doc drift `src/modules/` ya
+tiene ticket propio: **T-076** (no se duplica).
+
+## T-162 ✅ Grants por columna en `consultoras`: cierra el bypass del billing gate — EN BRANCH
+
+Hallazgo A3. `consultoras_update_own_owner` (T-011, refactor T-015) habilitaba UPDATE de
+la fila **entera** a cualquier owner: sin restricción por columna, sin trigger BEFORE que
+congele nada (el único BEFORE es `set_updated_at`; T-121 sumó un AFTER que audita, no que
+previene). Y `getBillingStatus` cae a `plan`/`trial_hasta` cuando la consultora no tiene
+fila en `suscripciones` (`src/shared/billing/access.ts:63-70`). **Confirmado contra prod**:
+`authenticated` tenía `UPDATE` a nivel tabla (default de Supabase, ninguna migración lo
+revocó) → un owner con trial vencido emitía `PATCH /rest/v1/consultoras` con
+`{"trial_hasta":"2099-01-01"}` usando su propio JWT + la anon key pública, la USING pasaba
+y el gate volvía a ok. Quedaba en `audit_log` por T-121, pero no se prevenía.
+
+**Fix**: privilegio por columna. `revoke update on public.consultoras from anon,
+authenticated` + `grant update (auto_create_event_on_sign, logo_storage_path) ... to
+authenticated`. **Dos** columnas, que son las que escribe el cliente de sesión:
+`auto_create_event_on_sign` (`settings/consultora/actions.ts:165`) y `logo_storage_path`
+(`api/settings/consultora/logo/route.ts:145` al subir + `settings/consultora/actions.ts:79`
+al borrar). `onboarding_completado_at` sí va por service-role y su docblock explica por
+qué: el actor que dispara el onboarding puede no ser owner y la policy es owner-only, así
+que con cliente de sesión un member no marcaría nada. `name`/`cuit` no tienen UI de edición
+hoy — si se agrega, el grant falla fuerte y obliga a sumarla acá deliberadamente (test 3 lo
+fija). `service_role` no se toca: conserva UPDATE completo (webhook MP,
+`sync_consultora_plan_from_suscripcion`, churn reaper). Los privilegios por columna se
+chequean contra el SET del statement, no contra lo que toca un trigger → `set_updated_at`
+sigue funcionando sin grant.
+
+**Trampa que costó un CI rojo**: el flujo del logo usa el service-role SOLO para el objeto
+de Storage y hace el UPDATE de la columna con el cliente de **sesión**, a propósito
+(comentario AUD-003 en `logo/route.ts:125-128`). Un censo por proximidad al
+`createServiceRoleClient()` lo atribuye mal y deja `logo_storage_path` fuera del grant →
+rompe alta y borrado de logo. Lo cazaron `consultora-logo-actions.test.ts` (5/6/7) y el E2E
+`consultora-logo.spec.ts`. **Al auditar qué cliente hace un write, seguir la cadena
+`X.from(...)`, no el `createClient` más cercano.**
+
+`rls.test.ts` ("userA NO puede UPDATE consultora de otro tenant") pasa a escribir
+`auto_create_event_on_sign` en vez de `name`: con `name` ya inescribible el test daría
+42501 y dejaría de ejercitar lo que quiere (que la RLS filtra el UPDATE cross-tenant). La
+inescribibilidad de `name` la cubre el test 3 del archivo nuevo.
+
+Se suma `WITH CHECK` simétrico a la policy (hoy redundante sin grant sobre `id`, pero deja
+la policy correcta por sí sola si un grant futuro se amplía sin revisar esto).
+
+Migración `20260803000001_t162_consultoras_column_grants.sql` — primera del repo con
+`set lock_timeout`/`set statement_timeout`: es la primera desde T-151 con DDL que dispara
+`require-timeout-settings` de squawk (`drop policy`); las post-lint eran todas
+`create or replace function`, que no activa la regla. Tests: 8 en
+`src/tests/integration/t162-consultoras-column-grants.test.ts` (bypass muerto ×3, lo que
+debe seguir andando ×3 —incluye logo_storage_path—, policy ortogonal al grant ×2).
+
+**Nota de doc**: el header de `20260605000001_t122_consultoras_plan_sync.sql:47` afirma que
+"el UPDATE de consultoras es service_role-only por RLS". Era falso y lo fue siempre. No se
+corrige ahí (las migraciones aplicadas son inmutables); desde T-162 la afirmación pasa a
+ser cierta salvo por `auto_create_event_on_sign`.
+
+## T-163 🔴→✅ Cerrar 6 RPC `security definer` invocables sin sesión (CRÍTICO) — EN BRANCH
+
+Hallazgo A2, **escalado a crítico durante la implementación**. La auditoría había marcado
+3 funciones sin `revoke` como severidad media ("cualquiera dispara notificaciones"). El
+censo de ACL efectivos en prod (`pg_proc.proacl`) encontró **6**, y una convierte el
+hallazgo en exfiltración de secreto.
+
+**Causa raíz, y es la lección forward**: en Supabase `revoke ... from public` **no** cierra
+nada. El proyecto corre `ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS TO anon,
+authenticated`, que da grants **nominales** a esos roles; revocar de `PUBLIC` no los toca.
+Por eso `set_cron_vault_secret` declaraba en su propio comentario *"Restringido a
+service_role"*, tenía su `revoke ... from public`, y seguía invocable por `anon`. **Un lint
+de "¿tiene revoke?" habría dado verde en las 3 funciones rotas.**
+
+Estado en prod antes (`=X` = PUBLIC): `process_pending_reminders`,
+`process_pending_billing_dunning` y `process_dunning_recovery` con `=X | anon |
+authenticated` (sin revoke); `process_epp_weekly_summary` y `process_subscription_churn`
+con `anon` (revoke que omitía `anon`); `set_cron_vault_secret` con `anon | authenticated`
+(ídem).
+
+**La cadena crítica**, explotable con sólo la anon key pública (que viaja en el bundle del
+cliente por diseño): el allowlist de `set_cron_vault_secret` incluye
+`cron_dispatch_base_url` → `process_pending_reminders` lee ese secret y arma
+`v_endpoint := v_base_url || '/api/calendar/dispatch-reminder'` → hace `net.http_post` con
+`'X-Internal-Cron-Secret', v_secret` en el header → **ambas son anon-invocables**. Dos
+requests y el `INTERNAL_CRON_SECRET` sale hacia un host arbitrario, más el pipeline de
+notificaciones entero redirigido. Ese secreto protege los 4 endpoints `/api/cron/*` y
+`dispatch-reminder`. **Rotarlo al cerrar**: desde el repo no hay forma de saber si se usó
+(mirar `net._http_response` / logs de pg_net).
+
+**Fix**: `revoke all ... from public, anon, authenticated` + `grant execute ... to
+service_role` en las 6. Los 5 cron jobs no se rompen: corren como `postgres` (verificado en
+`cron.job.username`), owner de las funciones, que conserva EXECUTE siempre.
+
+**Alcance deliberado**: sólo esas 6. El censo encontró 45 funciones más con ACL permisiva,
+pero **todas devuelven `trigger`** — PostgREST no las expone en `/rpc/` y Postgres rechaza
+invocarlas directo. Revocarlas sería ruido sin cambiar la superficie real.
+
+**Regla de lint nueva** (`scripts/lib/secdef-lint.mjs`, enganchada como 3er paso de
+`lint-migrations.mjs`): toda función `security definer` no-trigger de una migración nueva
+debe tener un `revoke` que **nombre `anon`**. Pragma de escape
+`-- lint:secdef-allow <nombre> — <motivo>`. 9 unit tests, dos de ellos con el **texto real**
+de las migraciones que abrieron el agujero (T-031 y T-109) como regresión.
+
+Tests de integración (6): anon → 42501 en las 6 RPC, más un positivo de `service_role`.
+Diseño defensivo: se assertea el código `42501` **exacto** (no "hubo error"), y a
+`set_cron_vault_secret` se le pasa un `secret_name` fuera del allowlist, así ni en el caso
+malo se escribe un secret. El positivo de `service_role` usa ese mismo nombre inválido:
+llegar al `P0001` del allowlist prueba que pasó privilegios sin ejecutar nada.
+
+## T-164 ✅ Raíz de tenancy: `create_consultora_and_owner` cerrada + claim determinista — EN BRANCH
+
+Hallazgo A1. Dos piezas que sólo eran peligrosas juntas.
+
+**Pieza 1** — la RPC estaba granteada a `authenticated` y no compara `p_user_id` contra
+`auth.uid()`. Como PostgREST expone `/rpc/`, cualquier logueado podía (a) auto-servirse
+consultoras, cada una con su trial 14d limpio y su propio billing gate, o (b) insertarle al
+uuid de un **tercero** una segunda membership — el UNIQUE es `(user_id, consultora_id)`, no
+`(user_id)`.
+
+**Pieza 2** — `custom_access_token_hook` resolvía el claim con `limit 1` **sin `order by`**,
+bajo un comentario que afirmaba que *"el UNIQUE en consultora_members ya garantiza maximo
+1"*. Falso: es compuesto. Con dos memberships Postgres puede devolver cualquiera → el claim
+`consultora_id` de la víctima podía apuntar al tenant del atacante: sus datos desaparecen
+(la RLS filtra por el claim) y sus escrituras nuevas aterrizan en el tenant equivocado.
+
+**Fix 1**: `revoke all ... from public, anon, authenticated` + grant sólo a `service_role`.
+El único caller productivo es la server action de signup, que ya la invoca con service-role
+a propósito — y hay un test de regresión que explica por qué (T-012/T-013: la sesión de
+`signUp()` no se propaga en cookies dentro de la misma request, así que con el client de
+sesión la RPC corría con rol `anon` efectivo). Los 5 call-sites de tests usan admin; el
+único con anon ya esperaba `permission denied`.
+
+**Fix 2**: `order by created_at asc, id asc` en el hook. No sólo lo vuelve determinista:
+hace ganar siempre a la membership **más vieja**, así que una fila plantada (necesariamente
+posterior) no puede secuestrar el claim. Defensa en profundidad — con el Fix 1 el vector de
+plantado ya queda cerrado.
+
+**No se agrega `unique (user_id)`**: el schema soporta m2m a propósito (`my_consultora_ids()`
+devuelve `setof uuid`; el comentario de la tabla dice *"MVP single-tenant per user pero el
+schema soporta m2m"*). Una constraint cerraría esa puerta de diseño para arreglar algo que
+el `order by` ya resuelve. Lo que sí se corrige es el comentario que afirmaba lo que no era.
+
+Migración `20260804000001_t164_tenancy_root_hardening.sql`; el cuerpo del hook se re-emite
+verbatim salvo el select y su comentario (misma firma → sin drift en `types.ts`). Los grants
+del hook se re-emiten porque el lint de T-163 exige que el revoke nombre `anon` en el mismo
+archivo. 5 tests de integración: los 3 de privilegios (logueado auto-servicio, logueado
+contra un tercero, anon) y los 2 del claim (con dos memberships gana la más vieja;
+estabilidad en 3 invocaciones).
+
 ## T-060c 🔜 RPC atómica `close_checklist_execution` (flip + CAPA + gen_acciones en una tx) [BAJA — opcional]
 
 **Detectado en T-060b** (Enfoque 1, opción A). `cerrarEjecucionAction` inserta las CAPAs + invoca `gen_acciones_calendar_for` **antes** del flip a `cerrada` (último paso, CAS `.eq('estado','borrador')`). Eso garantiza que una ejecución `cerrada` SIEMPRE tenga sus CAPAs (el INSERT de CAPAs es fatal/pre-flip) y, en el happy path, sus eventos. Dos residuales conocidos, ambos de probabilidad ≈0 y auto-corregibles en reintento (la ejecución sigue `borrador` ante cualquier fallo pre-flip → todo re-corre idempotente):
